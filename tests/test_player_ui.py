@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 
 from test_playback_regressions import APP
 import main
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTime, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QDialog, QMenu, QPushButton, QSpinBox
+from PySide6.QtWidgets import QComboBox, QDialog, QMenu, QPushButton, QRadioButton, QSpinBox, QTimeEdit
 
 
 class PlayerUiTests(unittest.TestCase):
@@ -196,7 +196,7 @@ class PlayerUiTests(unittest.TestCase):
             timer._tick()
             self.assertAlmostEqual(player.volume, 50)
 
-    def test_settings_dialog_saves_default_and_player_toggle_only_overrides_tonight(self):
+    def run_auto_show_dialog(self, switch_time=None, timing=None):
         errors = []
 
         def configure_dialog():
@@ -206,7 +206,16 @@ class PlayerUiTests(unittest.TestCase):
                 self.assertEqual(dialog.windowTitle(), "Auto-Show")
                 combo = dialog.findChild(QComboBox)
                 combo.setCurrentIndex(combo.findData("King of the Hill"))
-                dialog.findChild(QSpinBox).setValue(45)
+                time_edit = dialog.findChild(QTimeEdit)
+                # Default: two hours before the 2:00 AM auto sleep time.
+                self.assertEqual(time_edit.time(), QTime(0, 0))
+                if switch_time is not None:
+                    time_edit.setTime(switch_time)
+                immediate = dialog.findChild(QRadioButton, "auto_show_timing_immediate")
+                queued = dialog.findChild(QRadioButton, "auto_show_timing_queued")
+                self.assertTrue(immediate.isChecked())  # Default.
+                if timing == "queued":
+                    queued.setChecked(True)
                 dialog.findChild(main.ToggleSwitch).setChecked(True)
                 next(button for button in dialog.findChildren(QPushButton)
                      if button.text() == "Save").click()
@@ -218,18 +227,51 @@ class PlayerUiTests(unittest.TestCase):
         QTimer.singleShot(0, configure_dialog)
         self.window.show_auto_show_dialog()
         self.assertFalse(errors, errors)
+
+    def test_settings_dialog_saves_default_and_player_button_only_overrides_tonight(self):
+        self.run_auto_show_dialog(QTime(22, 15))
         self.assertEqual(self.window.auto_show.show_name, "King of the Hill")
-        self.assertEqual(self.window.auto_show.delay_minutes, 45)
+        self.assertEqual(self.window.auto_show.switch_time, "22:15")
         button = self.window.play_mode_widget.btn_auto_show
-        self.assertEqual(button.text(), "AUTO-SHOW\nON")
+        self.assertEqual(button.text(), "AUTO-SHOW\nAUTO")
+        self.assertIn("10:15 PM", button.toolTip())
         button.click()
-        self.assertFalse(self.window.auto_show.enabled)
+        self.assertEqual(self.window.auto_show.mode, 30)
         self.assertTrue(self.window.auto_show.default_enabled)
+        self.assertEqual(button.text(), "AUTO-SHOW\n30m")
+        for _ in range(4):
+            button.click()
         self.assertEqual(button.text(), "AUTO-SHOW\nOFF")
+        self.assertFalse(button.isChecked())
         with open(self.window._settings_path, encoding="utf-8") as handle:
             settings = json.load(handle)
         self.assertTrue(settings["auto_show_enabled"])
-        self.assertFalse(settings["auto_show_night_override"]["enabled"])
+        self.assertEqual(settings["auto_show_time"], "22:15")
+        self.assertEqual(settings["auto_show_night_override"]["mode"], "off")
+
+    def test_settings_dialog_saves_queued_trigger_timing(self):
+        self.run_auto_show_dialog(timing="queued")
+        self.assertEqual(self.window.auto_show.trigger_timing, "queued")
+        self.assertEqual(self.window._load_user_settings()["auto_show_trigger_timing"], "queued")
+        self.assertIn("Queued", self.window.play_mode_widget.btn_auto_show.toolTip())
+
+    def test_tv_vibe_checkboxes_include_or_exclude_break_parts(self):
+        settings = self.window.bumps_mode_widget
+        for part in ("interludes", "bumps", "commercials"):
+            check = settings.findChild(main.QCheckBox, f"tv_vibe_include_{part}")
+            self.assertTrue(check.isChecked())  # Everything plays by default.
+        settings.findChild(main.QCheckBox, "tv_vibe_include_commercials").click()
+        self.assertFalse(self.window.tv_vibe_include["commercials"])
+        self.assertFalse(self.window._load_user_settings()["tv_vibe_include_commercials"])
+        self.assertTrue(self.window.tv_vibe_include["bumps"])
+        self.assertTrue(settings.lbl_commercials.text().startswith("Commercials:"))
+
+    def test_untouched_default_switch_time_keeps_following_auto_sleep(self):
+        self.run_auto_show_dialog()
+        self.assertIsNone(self.window.auto_show.switch_time)
+        self.assertNotIn("auto_show_time", self.window._load_user_settings())
+        self.window.sleep_timer.set_auto_target("03:00")
+        self.assertEqual(self.window.auto_show.effective_switch_time(), (1, 0))
 
     def test_auto_show_label_fits_large_fonts_and_reappears_after_expansion(self):
         self.window.set_mode(2)

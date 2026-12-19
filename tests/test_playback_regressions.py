@@ -25,6 +25,13 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 APP = QApplication.instance() or QApplication([])
 
 
+class MemoryDurationStore(dict):
+    """In-memory stand-in for media_duration.DurationStore (never touches disk)."""
+
+    def set(self, key, seconds):
+        self[key] = float(seconds)
+
+
 class PlaybackHarness:
     """Exercise production navigation with fake player/UI and isolated scores."""
     for name in (
@@ -36,6 +43,9 @@ class PlaybackHarness:
         "_show_trim", "_episode_trim", "_episode_playback_end",
         "_episode_skip_key", "_current_skip_key", "_refresh_episode_skip_ranges",
         "_dismiss_skip_section_editor", "_skip_section_at_playhead",
+        "_remember_episode_duration", "_estimate_episode_seconds",
+        "_start_tv_vibe_break", "_advance_tv_vibe_break", "_next_interlude_path",
+        "_refresh_commercials", "set_tv_vibe_include",
     ):
         locals()[name] = getattr(MainWindow, name)
 
@@ -56,6 +66,14 @@ class PlaybackHarness:
         self._in_bump_playback = False
         self._pending_bump_item = None
         self._pending_next_index = None
+        self._pending_auto_show = False
+        self._episode_duration_store = MemoryDurationStore()
+        self._header_duration_cache = {}
+        self._last_episode_duration = None
+        self.tv_vibe_include = {'interludes': True, 'bumps': True, 'commercials': True}
+        self._break_videos = []
+        self._commercials_dir = ''
+        self._skip_next_preroll_interstitial = False
         self.sleep_timer_active = True
         self.auto_sleep_enabled = False
         self.bumps_enabled = False
@@ -75,9 +93,11 @@ class PlaybackHarness:
             "_sync_keep_awake", "_resume_sleep_countdown_if_needed",
             "_update_track_button_labels", "setWindowTitle", "show_controls",
             "_log_event", "_persist_resume_state", "update_time_label", "stop_playback",
-            "_set_stop_reason",
+            "_set_stop_reason", "play_bump",
         ):
             setattr(self, name, Mock())
+        # Break videos "start" successfully; tests end them by calling on-finish paths.
+        self._play_preroll_interstitial = Mock(return_value=True)
 
 
 class IsolatedPlaylistTest(unittest.TestCase):

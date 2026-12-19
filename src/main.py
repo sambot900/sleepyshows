@@ -24,6 +24,11 @@ import datetime
 from bump_state import BumpState
 from sleep_timer import SleepTimerController
 from auto_show import AutoShowController
+from media_duration import DurationStore, read_duration
+from tv_vibe import plan_break
+
+# Marks a TV Vibe break that ends without a bump (bumps excluded or none available).
+_BREAK_END = {'type': 'break_end'}
 from skip_sections import SkipSectionDialog, format_timestamp, merge_sections, saved_sections, section_at
 from missing_media_recovery import MissingMediaRecovery
 from play_history_dialog import PlayHistoryDialog
@@ -1090,6 +1095,31 @@ class BumpsModeWidget(QWidget):
         self.btn_trim.clicked.connect(self.main_window.show_trim_dialog)
         layout.addWidget(self.btn_trim)
 
+        # --- TV Vibe: what plays in the breaks between shows ---
+        layout.addSpacing(8)
+        tv_vibe_title = QLabel("TV Vibe")
+        tv_vibe_title.setStyleSheet("font-size: 18px; font-weight: bold; color: white;")
+        layout.addWidget(tv_vibe_title)
+        tv_vibe_hint = QLabel(
+            "Breaks play interlude > commercials > interlude > bump between shows. "
+            "Commercials depend on the last episode's length: none under 10 minutes, "
+            "1 up to 25 minutes, 2 up to 40 minutes, 3 beyond. With 5 or fewer commercial "
+            "files, at most 1 plays per break; with 6 to 8, at most 2.")
+        tv_vibe_hint.setWordWrap(True)
+        tv_vibe_hint.setStyleSheet("font-size: 13px; color: #999;")
+        layout.addWidget(tv_vibe_hint)
+        tv_vibe_row = QHBoxLayout()
+        self.tv_vibe_checks = {}
+        for part, label in (('interludes', "Interludes"), ('bumps', "Bumps"), ('commercials', "Commercials")):
+            check = QCheckBox(label)
+            check.setObjectName(f"tv_vibe_include_{part}")
+            check.setChecked(self.main_window.tv_vibe_include[part])
+            check.toggled.connect(lambda checked, part=part: self.main_window.set_tv_vibe_include(part, checked))
+            tv_vibe_row.addWidget(check)
+            self.tv_vibe_checks[part] = check
+        tv_vibe_row.addStretch(1)
+        layout.addLayout(tv_vibe_row)
+
         # --- Sound settings ---
         def add_toggle_row(label_text, initial_checked, on_toggle):
             row = QHBoxLayout()
@@ -1210,6 +1240,10 @@ class BumpsModeWidget(QWidget):
         self.lbl_interludes.setStyleSheet("font-size: 14px; color: #e0e0e0;")
         layout.addWidget(self.lbl_interludes)
 
+        self.lbl_commercials = QLabel("Commercials: 0")
+        self.lbl_commercials.setStyleSheet("font-size: 14px; color: #e0e0e0;")
+        layout.addWidget(self.lbl_commercials)
+
         layout.addSpacing(20)
 
         # --- Diagnostics ---
@@ -1311,6 +1345,14 @@ class BumpsModeWidget(QWidget):
                 self.lbl_interludes.setText(f"Interludes: {inter_n}")
             else:
                 self.lbl_interludes.setText("Interludes: (not set)")
+        except Exception:
+            pass
+        try:
+            if getattr(self.main_window, '_commercials_dir', ''):
+                commercials_n = self.main_window._refresh_commercials()
+                self.lbl_commercials.setText(f"Commercials: {commercials_n}")
+            else:
+                self.lbl_commercials.setText("Commercials: (no TV Vibe/commercials folder)")
         except Exception:
             pass
 
@@ -6388,7 +6430,8 @@ class PlayModeWidget(QWidget):
         self.btn_auto_show.setFixedSize(110, button_height)
         self.btn_auto_show.setStyleSheet(track_font_style + " background: transparent; border: none; color: white;")
         self.btn_auto_show.setCheckable(True)
-        self.btn_auto_show.clicked.connect(self.main_window.toggle_auto_show_for_night)
+        # Single-press cycle: AUTO → 30m → 60m → 90m → 120m → OFF.
+        self.btn_auto_show.clicked.connect(self.main_window.cycle_auto_show_for_night)
         right_layout.addWidget(self.btn_auto_show)
         
         # Shuffle Button (Icon with text)
@@ -7712,9 +7755,11 @@ class MainWindow(QMainWindow):
         self.auto_show = AutoShowController(
             self, enabled=self._settings.get('auto_show_enabled', False),
             show_name=self._settings.get('auto_show_name', ''),
-            delay_minutes=self._settings.get('auto_show_delay_minutes', 60),
+            switch_time=self._settings.get('auto_show_time'),
+            trigger_timing=self._settings.get('auto_show_trigger_timing', 'immediate'),
         )
         self.auto_show.state_changed.connect(self._on_auto_show_state_changed)
+        self.auto_show.display_changed.connect(self._update_auto_show_ui)
         self.auto_show.switch_requested.connect(self._switch_to_auto_show)
         
         # Mouse Hover Timer
@@ -7773,6 +7818,20 @@ class MainWindow(QMainWindow):
 
         # Playback diagnostics: JSONL event log (helps debug overnight stops).
         self._playback_log_path = os.path.join(_get_user_config_dir(), 'playback_events.jsonl')
+        # Episode lengths for queued Auto-Show: read from file headers, with
+        # durations the player reported as a fallback.
+        self._episode_duration_store = DurationStore(
+            os.path.join(_get_user_config_dir(), 'episode_durations.json'))
+        self._header_duration_cache = {}
+        self._last_episode_duration = None
+        self._pending_auto_show = False
+        # TV Vibe breaks: which parts play, and the videos still queued in this break.
+        self.tv_vibe_include = {
+            part: bool(self._settings.get(f'tv_vibe_include_{part}', True))
+            for part in ('interludes', 'bumps', 'commercials')
+        }
+        self._break_videos = []
+        self._commercials_dir = ''
         self._last_stop_reason = None
 
         # Chronological progress only: episode key -> (position, duration).
@@ -10918,18 +10977,31 @@ class MainWindow(QMainWindow):
         self.player.set_volume(self.playback_volume * factor)
         self.fx_player.set_volume_scale(factor)
 
-    def set_auto_show_settings(self, enabled, show_name, delay_minutes):
+    def set_auto_show_settings(self, enabled, show_name, switch_time=None, trigger_timing=None):
+        """Save Auto-Show settings.
+
+        ``switch_time=None`` follows the auto sleep time minus 2 hours;
+        ``trigger_timing=None`` keeps the current timing.
+        """
         show_name = str(show_name or '').strip()
-        delay_minutes = AutoShowController.parse_delay(delay_minutes)
+        switch_time = AutoShowController.parse_time(switch_time)
+        if trigger_timing is None:
+            trigger_timing = self.auto_show.trigger_timing
+        trigger_timing = AutoShowController.parse_trigger_timing(trigger_timing)
         self._settings.update({
             'auto_show_enabled': bool(enabled),
             'auto_show_name': show_name,
-            'auto_show_delay_minutes': delay_minutes,
+            'auto_show_trigger_timing': trigger_timing,
         })
-        self.auto_show.configure(enabled, show_name, delay_minutes)
+        self._settings.pop('auto_show_delay_minutes', None)
+        if switch_time is None:
+            self._settings.pop('auto_show_time', None)
+        else:
+            self._settings['auto_show_time'] = switch_time
+        self.auto_show.configure(enabled, show_name, switch_time, trigger_timing)
 
-    def toggle_auto_show_for_night(self):
-        self.auto_show.toggle_for_night()
+    def cycle_auto_show_for_night(self):
+        self.auto_show.cycle_for_night()
 
     def _on_auto_show_state_changed(self):
         override = self.auto_show.export_override()
@@ -10946,19 +11018,44 @@ class MainWindow(QMainWindow):
             return
         controller = self.auto_show
         button = widget.btn_auto_show
-        button.setText(f"AUTO-SHOW\n{'ON' if controller.enabled else 'OFF'}")
+        mode = controller.mode
+        if controller.switched and mode != 'off':
+            state = 'DONE'
+        elif controller.queued:
+            state = 'NEXT'
+        elif isinstance(mode, int):
+            state = f"{controller.remaining_minutes()}m"
+        else:
+            state = str(mode).upper()
+        button.setText(f"AUTO-SHOW\n{state}")
         button.setChecked(controller.enabled)
         button.setEnabled(bool(controller.show_name))
         if not controller.show_name:
             button.setToolTip("Choose a destination in Settings → Auto-Show.")
             return
+        show = controller.show_name
         reset_time = self.sleep_timer.auto_time_label() if self.auto_sleep_enabled else 'midnight'
-        detail = f"Switch to {controller.show_name} after {controller.delay_minutes} minutes of playback."
         if controller.error:
             detail = controller.error
         elif controller.switched:
-            detail = f"Tonight's switch to {controller.show_name} is complete."
-        button.setToolTip(f"{detail}\nToggle for tonight only. Resets to the app setting at {reset_time}.")
+            detail = f"Tonight's switch to {show} is complete."
+        elif controller.queued:
+            detail = f"Switching to {show} when this episode ends."
+        elif mode == 'auto' and controller.auto_skipped_tonight():
+            detail = (f"Tonight's {controller.switch_label()} switch to {show} was skipped "
+                      "because playback started after it.")
+        elif mode == 'auto':
+            detail = f"Switch to {show} at {controller.switch_label()}."
+        elif isinstance(mode, int):
+            detail = (f"Switch to {show} after {mode} minutes of playback "
+                      f"({controller.remaining_minutes()} left). Pauses do not count.")
+        else:
+            detail = "Auto-Show is off for tonight."
+        default = controller.default_mode.upper()
+        if controller.trigger_timing == 'queued' and not controller.switched:
+            detail += "\nQueued: waits for the current episode to end."
+        button.setToolTip(f"{detail}\nClick to change: AUTO, 30, 60, 90, 120 minutes, or OFF.\n"
+                          f"Tonight only. Resets to {default} (from Settings) at {reset_time}.")
 
     def show_auto_show_dialog(self):
         dlg = QDialog(self)
@@ -10967,11 +11064,16 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
+        from PySide6.QtWidgets import QButtonGroup, QRadioButton, QTimeEdit
+        from PySide6.QtCore import QTime
+
         info = QLabel(
-            "Switch to your chosen show once each night after the selected amount of playback.\n"
-            "Pauses do not count. Your sleep timer continues after the switch.\n"
-            "The player toggle applies only for tonight. It resets to this setting at the auto sleep "
-            "time, or at midnight when auto sleep is disabled."
+            "Switch to your chosen show once each night at the time below. If playback starts "
+            "after that time, the switch is skipped for the night. Your sleep timer continues "
+            "after the switch.\n"
+            "The player button picks tonight's mode: AUTO (this time), 30, 60, 90 or 120 minutes "
+            "of playback, or OFF. It resets to this setting at the auto sleep time, or at "
+            "midnight when auto sleep is disabled."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -11004,14 +11106,51 @@ class MainWindow(QMainWindow):
         show_row.addWidget(shows, 1)
         layout.addLayout(show_row)
 
-        delay_row = QHBoxLayout()
-        delay_row.addWidget(QLabel("Switch after:"))
-        delay = QSpinBox()
-        delay.setRange(1, 1440)
-        delay.setSuffix(" minutes of playback")
-        delay.setValue(self.auto_show.delay_minutes)
-        delay_row.addWidget(delay)
-        layout.addLayout(delay_row)
+        time_row = QHBoxLayout()
+        time_row.addWidget(QLabel("Switch at:"))
+        switch_time = QTimeEdit()
+        switch_time.setDisplayFormat("h:mm AP")
+        initial_time = QTime(*self.auto_show.effective_switch_time())
+        switch_time.setTime(initial_time)
+        time_row.addWidget(switch_time)
+        default_hint = QLabel(
+            f"Default: 2 hours before auto sleep ({self.auto_show.time_label(*self.auto_show.default_switch_time())})")
+        default_hint.setStyleSheet("color: #aaaaaa;")
+        time_row.addWidget(default_hint)
+        time_row.addStretch(1)
+        layout.addLayout(time_row)
+
+        timing_row = QHBoxLayout()
+        timing_row.addWidget(QLabel("Trigger timing:"))
+        timing_immediate = QRadioButton("Immediate")
+        timing_immediate.setObjectName("auto_show_timing_immediate")
+        timing_queued = QRadioButton("Queued")
+        timing_queued.setObjectName("auto_show_timing_queued")
+        timing_group = QButtonGroup(dlg)
+        timing_group.addButton(timing_immediate)
+        timing_group.addButton(timing_queued)
+        (timing_queued if self.auto_show.trigger_timing == 'queued' else timing_immediate).setChecked(True)
+        timing_row.addWidget(timing_immediate)
+        timing_row.addWidget(timing_queued)
+        timing_row.addStretch(1)
+        layout.addLayout(timing_row)
+        timing_info = QLabel()
+        timing_info.setWordWrap(True)
+        timing_info.setStyleSheet("color: #aaaaaa;")
+        layout.addWidget(timing_info)
+
+        def describe_timing():
+            if timing_queued.isChecked():
+                timing_info.setText(
+                    "Queued: never cuts into an episode. The switch waits for the current episode "
+                    "to end, with the usual interlude and bump when TV Vibe is on. If the next "
+                    "episode would run 30 or more minutes past the switch point, it switches "
+                    "after the current episode instead.")
+            else:
+                timing_info.setText("Immediate: switches the moment the switch point is reached.")
+
+        timing_immediate.toggled.connect(describe_timing)
+        describe_timing()
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -11025,13 +11164,20 @@ class MainWindow(QMainWindow):
             if enable_toggle.isChecked() and not name:
                 QMessageBox.information(dlg, "Auto-Show", "Choose a destination show to enable Auto-Show.")
                 return
-            self.set_auto_show_settings(enable_toggle.isChecked(), name, delay.value())
+            chosen = switch_time.time()
+            if self.auto_show.switch_time is None and chosen == initial_time:
+                # Untouched default keeps following the auto sleep time.
+                time_str = None
+            else:
+                time_str = f"{chosen.hour():02d}:{chosen.minute():02d}"
+            timing = 'queued' if timing_queued.isChecked() else 'immediate'
+            self.set_auto_show_settings(enable_toggle.isChecked(), name, time_str, timing)
             dlg.accept()
 
         save.clicked.connect(save_settings)
         buttons.addWidget(save)
         layout.addLayout(buttons)
-        dlg.resize(520, 330)
+        dlg.resize(560, 440)
         dlg.exec()
 
     def _show_trim(self, show_name):
@@ -11301,7 +11447,7 @@ class MainWindow(QMainWindow):
     def _switch_to_auto_show(self, show_name):
         filename = resolve_playlist_path(os.path.join('playlists', f'{show_name}.json'))
         if self._norm_match_path(getattr(self, 'current_playlist_filename', '') or '') == self._norm_match_path(filename):
-            return
+            return False
         try:
             data = playlist_io.load_playlist_json(filename).data
             items = data.get('playlist', [])
@@ -11317,7 +11463,7 @@ class MainWindow(QMainWindow):
             self.auto_show.report_error(message)
             self._log_event('auto_show_unavailable', show=show_name, error=str(exc))
             self._show_mpv_osd_text(message, duration_ms=4000)
-            return
+            return False
 
         self._persist_resume_state(force=True, reason='auto_show_switch')
         self._save_current_episode_position()
@@ -11331,11 +11477,103 @@ class MainWindow(QMainWindow):
         self.load_playlist(filename, auto_play=False)
         if self._norm_match_path(getattr(self, 'current_playlist_filename', '') or '') != self._norm_match_path(filename):
             self.auto_show.report_error(f"Auto-Show couldn't load {show_name}.")
-            return
+            return False
         start_index = self._predict_default_start_index()
         self.play_index(start_index, bypass_bump_gate=True, suppress_ui=True)
         self._log_event('auto_show_switched', show=show_name)
         _record_show_played(show_name)
+        return True
+
+    # --- Queued Auto-Show: switch only at episode boundaries ---
+
+    def _estimate_episode_seconds(self, index):
+        """Estimate how long episode ``index`` will play, and where the estimate came from.
+
+        Order: the file's header, the duration the player saw last time, then
+        the current episode's length. Show trims are subtracted.
+        """
+        pm = self.playlist_manager
+        try:
+            path = pm._episode_path_for_index(index)
+            key = pm._norm_path_key(path)
+        except Exception:
+            return None, 'unknown'
+        seconds, source = None, 'unknown'
+        if path:
+            if key in self._header_duration_cache:
+                seconds = self._header_duration_cache[key]
+            else:
+                try:
+                    seconds = read_duration(self._resolve_video_play_target(path))
+                except Exception:
+                    seconds = None
+                self._header_duration_cache[key] = seconds
+            if seconds:
+                source = 'file'
+        if not seconds:
+            seconds = self._episode_duration_store.get(key)
+            source = 'last_seen' if seconds else source
+        if not seconds and self._last_episode_duration:
+            seconds, source = float(self._last_episode_duration), 'current_episode'
+        if not seconds:
+            return None, 'unknown'
+        start_trim, end_trim = self._episode_trim(index)
+        return max(0.0, float(seconds) - float(start_trim or 0) - float(end_trim or 0)), source
+
+    def _queued_auto_show_at_boundary(self, next_idx, *, break_played):
+        """At a natural episode boundary, switch to Auto-Show instead of ``next_idx``?
+
+        Returns True when the switch (or the break before it) has started.
+        """
+        controller = self.auto_show
+        if controller.trigger_timing != 'queued':
+            return False
+        if not (getattr(self, '_advancing_from_eof', False)
+                or getattr(self, '_advancing_from_bump_end', False)):
+            return False
+        pm = self.playlist_manager
+        try:
+            if not pm.is_episode_item(pm.current_playlist[next_idx]):
+                return False
+        except Exception:
+            return False
+        seconds, source = self._estimate_episode_seconds(next_idx)
+        if not controller.should_switch_at_boundary(seconds):
+            return False
+        try:
+            remaining = controller.seconds_until_trigger()
+            self._log_event('auto_show_queued_boundary', show=controller.show_name,
+                            next_index=int(next_idx), next_seconds=seconds, duration_source=source,
+                            seconds_until_trigger=None if remaining is None else round(remaining, 1),
+                            trigger_reached=bool(controller.queued))
+        except Exception:
+            pass
+
+        # Play the usual break first so the switch looks like regular programming.
+        if (not break_played and self.bumps_enabled
+                and self.video_stack.currentIndex() != 1
+                and not bool(getattr(self, '_in_bump_playback', False))):
+            self.stop_bump_playback()
+            self._pending_next_index = None
+            self._pending_auto_show = True
+            try:
+                self._log_event('bump_gate', pending='auto_show',
+                                has_preroll=not bool(getattr(self, '_skip_next_preroll_interstitial', False)))
+            except Exception:
+                pass
+            if self._start_tv_vibe_break(pm.bump_manager.get_random_bump,
+                                         after_episode=bool(getattr(self, '_advancing_from_eof', False))):
+                return True
+            self._pending_auto_show = False
+        return self._perform_queued_auto_show_switch()
+
+    def _perform_queued_auto_show_switch(self):
+        controller = self.auto_show
+        controller.mark_switched()
+        try:
+            return bool(self._switch_to_auto_show(controller.show_name))
+        except Exception:
+            return False
 
     def show_auto_sleep_timer_dialog(self):
         from PySide6.QtWidgets import QTimeEdit
@@ -11604,6 +11842,7 @@ class MainWindow(QMainWindow):
             self.playlist_manager.scan_interstitials(folder)
         except Exception:
             return
+        self._locate_commercials(folder)
 
         try:
             # Keep legacy field for internal use.
@@ -12400,6 +12639,7 @@ class MainWindow(QMainWindow):
 
         # New track start: clear per-start skip bookkeeping.
         self._skip_exposure_applied_for_start = None
+        self._pending_auto_show = False
         if 0 <= index < len(pm.current_playlist):
             # Save the current episode's position so we can restore it later
             # if the user navigates back (skip-to-prev / play_previous).
@@ -12445,14 +12685,14 @@ class MainWindow(QMainWindow):
 
                 # Only gate real episodes (not interstitials/explicit bump items).
                 if is_episode:
-                    bump_item = self._get_playable_bump(pm)
-
-                    # If no eligible bump exists (e.g., no music long enough), just play.
-                    if bump_item:
-                        self._pending_next_index = int(index)
-                        self._pending_next_record_history = bool(record_history)
-                        self._play_bump_with_optional_interstitial(bump_item)
+                    self._pending_next_index = int(index)
+                    self._pending_next_record_history = bool(record_history)
+                    if self._start_tv_vibe_break(lambda: self._get_playable_bump(pm),
+                                                 after_episode=bool(getattr(self, '_advancing_from_eof', False))):
                         return
+                    # Nothing to play in the break: just play the episode.
+                    self._pending_next_index = None
+                    self._pending_next_record_history = True
 
             # Global bumps are optional. If disabled, skip bump items.
             if isinstance(item, dict) and item.get('type') == 'bump' and not self.bumps_enabled:
@@ -12890,7 +13130,8 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0.0
 
-    def _play_preroll_interstitial(self, path: str) -> bool:
+    def _play_preroll_interstitial(self, path: str, kind: str = 'interlude') -> bool:
+        """Play a break video: an interlude or a commercial."""
         try:
             p = str(path or '').strip()
         except Exception:
@@ -12904,11 +13145,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Exposure scoring.
-        try:
-            self.playlist_manager.note_interstitial_played(p)
-        except Exception:
-            pass
+        # Exposure scoring (interludes only; commercials rotate without repeats).
+        if kind != 'commercial':
+            try:
+                self.playlist_manager.note_interstitial_played(p)
+            except Exception:
+                pass
 
         # Reset EOF watchdog state for this transient playback.
         try:
@@ -12936,11 +13178,12 @@ class MainWindow(QMainWindow):
             return False
 
         try:
-            self.setWindowTitle(f"Sleepy Shows - [IL] {os.path.basename(p)}")
+            tag = '[AD]' if kind == 'commercial' else '[IL]'
+            self.setWindowTitle(f"Sleepy Shows - {tag} {os.path.basename(p)}")
         except Exception:
             pass
         try:
-            self._log_event('play_start', kind='interstitial_preroll', source_path=str(p or ''), target=str(target or ''), index=int(getattr(self.playlist_manager, 'current_index', -1) or -1))
+            self._log_event('play_start', kind='commercial' if kind == 'commercial' else 'interstitial_preroll', source_path=str(p or ''), target=str(target or ''), index=int(getattr(self.playlist_manager, 'current_index', -1) or -1))
         except Exception:
             pass
 
@@ -12955,6 +13198,122 @@ class MainWindow(QMainWindow):
             pass
 
         return True
+
+    # --- TV Vibe breaks: interlude > commercials > interlude > bump ---
+
+    def set_tv_vibe_include(self, part, enabled):
+        """Include or exclude interludes, bumps or commercials from TV Vibe breaks."""
+        if part not in self.tv_vibe_include:
+            return
+        self.tv_vibe_include[part] = bool(enabled)
+        self._settings[f'tv_vibe_include_{part}'] = bool(enabled)
+        self._save_user_settings()
+
+    def _locate_commercials(self, interludes_folder):
+        """Commercials live next to interludes: <TV Vibe>/commercials."""
+        try:
+            parent = os.path.dirname(os.path.normpath(str(interludes_folder or '')))
+            found = _find_child_dir_case_insensitive(parent, 'commercials') if parent else None
+        except Exception:
+            found = None
+        self._commercials_dir = str(found or '')
+        self._refresh_commercials()
+
+    def _refresh_commercials(self):
+        """Rescan the commercials folder (cheap), so added files are picked up."""
+        try:
+            return self.playlist_manager.scan_commercials(self._commercials_dir)
+        except Exception:
+            return len(getattr(self.playlist_manager, 'commercials', []) or [])
+
+    def _next_interlude_path(self):
+        pm = self.playlist_manager
+        inters = list(getattr(pm, 'interstitials', []) or [])
+        if not inters:
+            return None
+        try:
+            path = pm.get_next_interstitial_path()
+        except Exception:
+            path = None
+        if not path:
+            try:
+                path = random.choice(inters)
+            except Exception:
+                path = None
+        return path or None
+
+    def _start_tv_vibe_break(self, get_bump, *, after_episode):
+        """Start a TV Vibe break before the pending show. Returns False if nothing plays.
+
+        ``get_bump`` returns a bump item (called only when bumps are included).
+        The caller sets ``_pending_next_index`` (or ``_pending_auto_show``) first.
+        """
+        include = self.tv_vibe_include
+        skip_first = bool(getattr(self, '_skip_next_preroll_interstitial', False))
+        self._skip_next_preroll_interstitial = False
+        commercial_files = self._refresh_commercials() if (after_episode and include['commercials']) else 0
+        plan = plan_break(
+            last_episode_seconds=self._last_episode_duration, after_episode=after_episode,
+            include_interludes=include['interludes'], include_bumps=include['bumps'],
+            include_commercials=include['commercials'], commercial_files=commercial_files,
+            skip_first_interlude=skip_first)
+
+        commercials = iter(self.playlist_manager.get_next_commercial_paths(plan.count('commercial')))
+        videos, bump_item = [], None
+        for step in plan:
+            if step == 'interlude':
+                path = self._next_interlude_path()
+            elif step == 'commercial':
+                path = next(commercials, None)
+            else:
+                try:
+                    bump_item = get_bump()
+                except Exception:
+                    bump_item = None
+                continue
+            if path:
+                videos.append((step, str(path)))
+        try:
+            self._log_event('tv_vibe_break', plan=plan, videos=[os.path.basename(p) for _, p in videos],
+                            bump=bool(bump_item), last_episode_seconds=self._last_episode_duration,
+                            commercial_files=commercial_files, after_episode=bool(after_episode))
+        except Exception:
+            pass
+
+        if not videos and bump_item is None:
+            return False
+        if not videos:
+            self.play_bump(bump_item)
+            return True
+        self._break_videos = videos
+        self._pending_bump_item = bump_item if bump_item is not None else _BREAK_END
+        self._advance_tv_vibe_break()
+        return True
+
+    def _advance_tv_vibe_break(self):
+        """Play the break's next video, else its bump, else the pending show."""
+        while self._break_videos:
+            kind, path = self._break_videos.pop(0)
+            if self._play_preroll_interstitial(path, kind=kind):
+                return
+        pending = self._pending_bump_item
+        self._pending_bump_item = None
+        if pending is not None and pending is not _BREAK_END:
+            self.play_bump(pending)
+            return
+        idx = getattr(self, '_pending_next_index', None)
+        self._advancing_from_bump_end = True
+        try:
+            if idx is not None:
+                record_history = bool(getattr(self, '_pending_next_record_history', True))
+                self._pending_next_index = None
+                self._pending_next_record_history = True
+                self.play_index(int(idx), record_history=record_history, bypass_bump_gate=True)
+            else:
+                self._bypass_bump_gate_once = True
+                self.play_next()
+        finally:
+            self._advancing_from_bump_end = False
 
     def _play_bump_with_optional_interstitial(self, bump_item: dict):
         """Play an interstitial before a bump (best-effort) when TV Vibes is on.
@@ -14239,6 +14598,7 @@ class MainWindow(QMainWindow):
 
         # Clear all pending bump/transition state so nothing fires after stop.
         try:
+            self._pending_auto_show = False
             self._pending_bump_item = None
             self._pending_next_index = None
             self._pending_next_record_history = True
@@ -14291,6 +14651,14 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+        # Queued Auto-Show: the break before the switch just ended.
+        if getattr(self, '_pending_auto_show', False):
+            self._pending_auto_show = False
+            if self._perform_queued_auto_show_switch():
+                return
+            # Couldn't switch: carry on with the current show (break already played).
+            bypass_bump_gate_once = True
+
         suppress_ui = False
         try:
             suppress_ui = self._should_suppress_auto_nav_ui()
@@ -14340,6 +14708,9 @@ class MainWindow(QMainWindow):
             self.stop_playback()
             return
 
+        if self._queued_auto_show_at_boundary(next_idx, break_played=bypass_bump_gate_once):
+            return
+
         # If the next item is itself a bump, just play it (no double-bump).
         try:
             next_item = pm.current_playlist[next_idx]
@@ -14368,23 +14739,19 @@ class MainWindow(QMainWindow):
             and self.video_stack.currentIndex() != 1
             and not bool(getattr(self, '_in_bump_playback', False))
         ):
-            bump_item = None
+            self.stop_bump_playback()
+            self._pending_next_index = int(next_idx)
+            self._pending_next_record_history = bool(record_history)
             try:
-                bump_item = pm.bump_manager.get_random_bump()
+                self._log_event('bump_gate', pending_index=int(next_idx),
+                                has_preroll=not bool(getattr(self, '_skip_next_preroll_interstitial', False)))
             except Exception:
-                bump_item = None
-
-            if bump_item:
-                self.stop_bump_playback()
-                self._pending_next_index = int(next_idx)
-                self._pending_next_record_history = bool(record_history)
-                try:
-                    self._log_event('bump_gate', pending_index=int(next_idx),
-                                    has_preroll=not bool(getattr(self, '_skip_next_preroll_interstitial', False)))
-                except Exception:
-                    pass
-                self._play_bump_with_optional_interstitial(bump_item)
+                pass
+            if self._start_tv_vibe_break(pm.bump_manager.get_random_bump,
+                                         after_episode=bool(getattr(self, '_advancing_from_eof', False))):
                 return
+            self._pending_next_index = None
+            self._pending_next_record_history = True
 
         self.play_index(next_idx, record_history=record_history, suppress_ui=bool(suppress_ui),
                          bypass_bump_gate=bypass_bump_gate_once)
@@ -14713,15 +15080,11 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # If an interstitial preroll just ended, start the pending bump instead of advancing.
+        # A break video (interlude/commercial) just ended: continue the break.
         pending_bump = getattr(self, '_pending_bump_item', None)
         if pending_bump is not None:
             try:
-                self._pending_bump_item = None
-            except Exception:
-                pass
-            try:
-                self.play_bump(pending_bump)
+                self._advance_tv_vibe_break()
                 return
             except Exception:
                 # Fall through to normal advance.
@@ -15308,6 +15671,7 @@ class MainWindow(QMainWindow):
         self.total_duration = duration
         self.update_time_label(0, duration) # Reset current? or keep
         self._refresh_episode_skip_ranges(duration)
+        self._remember_episode_duration(duration)
 
         # Old resume files can have a position without a duration. Apply the
         # completion rule once the resumed file's duration becomes available.
@@ -15370,6 +15734,27 @@ class MainWindow(QMainWindow):
                             self._schedule_inclusive_bump_video_overlay(int(dur_ms))
                         except Exception:
                             pass
+        except Exception:
+            pass
+
+    def _remember_episode_duration(self, duration):
+        """Store an episode's real length (not bumps or interludes) for later estimates."""
+        try:
+            if not duration or float(duration) <= 0:
+                return
+            if getattr(self, '_in_bump_playback', False) or getattr(self, '_pending_bump_item', None) is not None:
+                return
+            pm = self.playlist_manager
+            idx = pm.current_index
+            if idx is None or not 0 <= idx < len(pm.current_playlist):
+                return
+            if not pm.is_episode_item(pm.current_playlist[idx]):
+                return
+            key = pm._norm_path_key(pm._episode_path_for_index(idx))
+            if not key or pm._norm_path_key(getattr(self, '_last_play_source_path', '') or '') != key:
+                return
+            self._last_episode_duration = float(duration)
+            self._episode_duration_store.set(key, float(duration))
         except Exception:
             pass
 
