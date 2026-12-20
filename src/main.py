@@ -26,6 +26,7 @@ from sleep_timer import SleepTimerController
 from auto_show import AutoShowController
 from media_duration import DurationStore, read_duration
 from tv_vibe import plan_break
+from commercial_roster import DEFAULT_POOL_SIZE, CommercialRoster
 
 # Marks a TV Vibe break that ends without a bump (bumps excluded or none available).
 _BREAK_END = {'type': 'break_end'}
@@ -1102,9 +1103,8 @@ class BumpsModeWidget(QWidget):
         layout.addWidget(tv_vibe_title)
         tv_vibe_hint = QLabel(
             "Breaks play interlude > commercials > interlude > bump between shows. "
-            "Commercials depend on the last episode's length: none under 10 minutes, "
-            "1 up to 25 minutes, 2 up to 40 minutes, 3 beyond. With 5 or fewer commercial "
-            "files, at most 1 plays per break; with 6 to 8, at most 2.")
+            "Commercials depend on the last episode's length: none under 8 minutes, "
+            "1 from 8 to 20 minutes, 2 for 20 minutes or more.")
         tv_vibe_hint.setWordWrap(True)
         tv_vibe_hint.setStyleSheet("font-size: 13px; color: #999;")
         layout.addWidget(tv_vibe_hint)
@@ -1119,6 +1119,24 @@ class BumpsModeWidget(QWidget):
             self.tv_vibe_checks[part] = check
         tv_vibe_row.addStretch(1)
         layout.addLayout(tv_vibe_row)
+
+        pool_row = QHBoxLayout()
+        pool_label = QLabel("Commercials in rotation:")
+        self.spin_commercial_pool = QSpinBox()
+        self.spin_commercial_pool.setObjectName("tv_vibe_commercial_pool_size")
+        self.spin_commercial_pool.setRange(1, 500)
+        self.spin_commercial_pool.setKeyboardTracking(False)
+        self.spin_commercial_pool.setValue(self.main_window.commercial_pool_size)
+        self.spin_commercial_pool.valueChanged.connect(self.main_window.set_commercial_pool_size)
+        self.spin_commercial_pool.valueChanged.connect(lambda _value: self.refresh_status())
+        pool_label.setBuddy(self.spin_commercial_pool)
+        pool_row.addWidget(pool_label)
+        pool_row.addWidget(self.spin_commercial_pool)
+        pool_hint = QLabel("Breaks pick at random from this pool. After 4 AM each day, "
+                           "1–2 commercials that aired are swapped for new ones.")
+        pool_hint.setStyleSheet("font-size: 13px; color: #999;")
+        pool_row.addWidget(pool_hint, 1)
+        layout.addLayout(pool_row)
 
         # --- Sound settings ---
         def add_toggle_row(label_text, initial_checked, on_toggle):
@@ -1349,8 +1367,9 @@ class BumpsModeWidget(QWidget):
             pass
         try:
             if getattr(self.main_window, '_commercials_dir', ''):
-                commercials_n = self.main_window._refresh_commercials()
-                self.lbl_commercials.setText(f"Commercials: {commercials_n}")
+                in_rotation = self.main_window._refresh_commercials()
+                total = len(getattr(self.main_window.playlist_manager, 'commercials', []) or [])
+                self.lbl_commercials.setText(f"Commercials: {total} ({in_rotation} in rotation)")
             else:
                 self.lbl_commercials.setText("Commercials: (no TV Vibe/commercials folder)")
         except Exception:
@@ -7831,7 +7850,15 @@ class MainWindow(QMainWindow):
             for part in ('interludes', 'bumps', 'commercials')
         }
         self._break_videos = []
-        self._commercials_dir = ''
+        # Found earlier at startup, next to the interludes folder: keep it.
+        self._commercials_dir = getattr(self, '_commercials_dir', '')
+        try:
+            pool_size = int(self._settings.get('tv_vibe_commercial_pool_size', DEFAULT_POOL_SIZE))
+        except (TypeError, ValueError):
+            pool_size = DEFAULT_POOL_SIZE
+        self.commercial_pool_size = max(1, min(500, pool_size))
+        self._commercial_roster = CommercialRoster(
+            os.path.join(_get_user_config_dir(), 'commercial_roster.json'))
         self._last_stop_reason = None
 
         # Chronological progress only: episode key -> (position, duration).
@@ -13176,6 +13203,11 @@ class MainWindow(QMainWindow):
             self._played_since_start = True
         except Exception:
             return False
+        if kind == 'commercial':
+            try:
+                self._commercial_roster.note_played(p)
+            except Exception:
+                pass
 
         try:
             tag = '[AD]' if kind == 'commercial' else '[IL]'
@@ -13220,11 +13252,44 @@ class MainWindow(QMainWindow):
         self._refresh_commercials()
 
     def _refresh_commercials(self):
-        """Rescan the commercials folder (cheap), so added files are picked up."""
+        """Rescan the commercials folder and update the day's roster.
+
+        Returns how many commercials can air today (the pool size).
+        """
+        pm = self.playlist_manager
         try:
-            return self.playlist_manager.scan_commercials(self._commercials_dir)
+            pm.scan_commercials(getattr(self, '_commercials_dir', ''))
         except Exception:
-            return len(getattr(self.playlist_manager, 'commercials', []) or [])
+            pass
+        roster = getattr(self, '_commercial_roster', None)
+        files = list(getattr(pm, 'commercials', []) or [])
+        if roster is None:
+            return len(files)
+        try:
+            change = roster.sync(files, self.commercial_pool_size, datetime.datetime.now())
+        except Exception:
+            return len(roster.pool)
+        if change:
+            removed, added = change
+            try:
+                self._log_event('commercial_roster_changed',
+                                removed=[os.path.basename(p) for p in removed],
+                                added=[os.path.basename(p) for p in added],
+                                pool=len(roster.pool), waiting=len(roster.waiting))
+            except Exception:
+                pass
+        return len(roster.pool)
+
+    def set_commercial_pool_size(self, size):
+        """How many commercials air in a day's rotation (Settings → TV Vibe)."""
+        try:
+            size = max(1, min(500, int(size)))
+        except (TypeError, ValueError):
+            return
+        self.commercial_pool_size = size
+        self._settings['tv_vibe_commercial_pool_size'] = size
+        self._save_user_settings()
+        self._refresh_commercials()
 
     def _next_interlude_path(self):
         pm = self.playlist_manager
@@ -13258,7 +13323,7 @@ class MainWindow(QMainWindow):
             include_commercials=include['commercials'], commercial_files=commercial_files,
             skip_first_interlude=skip_first)
 
-        commercials = iter(self.playlist_manager.get_next_commercial_paths(plan.count('commercial')))
+        commercials = iter(self._commercial_roster.pick(plan.count('commercial')))
         videos, bump_item = [], None
         for step in plan:
             if step == 'interlude':

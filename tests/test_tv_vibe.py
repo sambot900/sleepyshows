@@ -11,35 +11,30 @@ from test_playback_regressions import APP  # noqa: F401  (creates the QApplicati
 from test_auto_show import AutoShowWindow
 from main import MainWindow
 from playlist_manager import PlaylistManager
-from tv_vibe import commercial_cap, commercials_for_episode, plan_break
+from tv_vibe import commercials_for_episode, plan_break
+from commercial_roster import CommercialRoster
 
 MIN = 60
 
 
 class BreakRuleTests(unittest.TestCase):
     def test_commercials_by_last_episode_length(self):
-        cases = [(None, 0), (0, 0), (9 * MIN + 59, 0), (10 * MIN, 1), (24 * MIN + 59, 1),
-                 (25 * MIN, 2), (40 * MIN, 2), (40 * MIN + 1, 3), (90 * MIN, 3)]
+        cases = [(None, 0), (0, 0), (7 * MIN + 59, 0), (8 * MIN, 1), (19 * MIN + 59, 1),
+                 (20 * MIN, 2), (45 * MIN, 2), (120 * MIN, 2)]
         for seconds, expected in cases:
             self.assertEqual(commercials_for_episode(seconds), expected, seconds)
-
-    def test_commercial_cap_by_library_size(self):
-        cases = [(0, 0), (1, 1), (5, 1), (6, 2), (8, 2), (9, 3), (40, 3)]
-        for files, expected in cases:
-            self.assertEqual(commercial_cap(files), expected, files)
 
     def test_break_shapes(self):
         long_episode = 45 * MIN
         self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=12),
-                         ['interlude', 'commercial', 'commercial', 'commercial', 'interlude', 'bump'])
-        self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=7),
                          ['interlude', 'commercial', 'commercial', 'interlude', 'bump'])
-        self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=3),
+        self.assertEqual(plan_break(last_episode_seconds=12 * MIN, commercial_files=12),
                          ['interlude', 'commercial', 'interlude', 'bump'])
-        self.assertEqual(plan_break(last_episode_seconds=22 * MIN, commercial_files=12),
+        # Never more than are in rotation.
+        self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=1),
                          ['interlude', 'commercial', 'interlude', 'bump'])
-        # Under 10 minutes, no files, first show of the session: one interlude.
-        self.assertEqual(plan_break(last_episode_seconds=8 * MIN, commercial_files=12), ['interlude', 'bump'])
+        # Under 8 minutes, no files, first show of the session: one interlude.
+        self.assertEqual(plan_break(last_episode_seconds=7 * MIN, commercial_files=12), ['interlude', 'bump'])
         self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=0), ['interlude', 'bump'])
         self.assertEqual(plan_break(last_episode_seconds=long_episode, commercial_files=12, after_episode=False),
                          ['interlude', 'bump'])
@@ -56,7 +51,7 @@ class BreakRuleTests(unittest.TestCase):
                          ['commercial', 'commercial', 'interlude', 'bump'])
 
 
-class CommercialRotationTests(unittest.TestCase):
+class CommercialScanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -70,26 +65,6 @@ class CommercialRotationTests(unittest.TestCase):
     def test_scan_counts_only_videos(self):
         self.assertEqual(self.pm.scan_commercials(self.folder), 4)
         self.assertEqual(self.pm.scan_commercials(os.path.join(self.tmp.name, 'missing')), 0)
-
-    def test_each_commercial_plays_once_before_repeats_and_never_twice_in_a_break(self):
-        self.pm.scan_commercials(self.folder)
-        first_round = self.pm.get_next_commercial_paths(3) + self.pm.get_next_commercial_paths(1)
-        self.assertEqual(len(set(first_round)), 4)
-        for _ in range(50):
-            picks = self.pm.get_next_commercial_paths(3)
-            self.assertEqual(len(picks), len(set(picks)))
-        self.assertEqual(len(self.pm.get_next_commercial_paths(10)), 4)
-
-    def test_rescan_keeps_rotation_unless_files_change(self):
-        self.pm.scan_commercials(self.folder)
-        self.pm.get_next_commercial_paths(1)
-        queue = list(self.pm._commercial_queue)
-        self.pm.scan_commercials(self.folder)
-        self.assertEqual(self.pm._commercial_queue, queue)
-        Path(self.folder, 'e.mp4').write_text('x')
-        self.assertEqual(self.pm.scan_commercials(self.folder), 5)
-        self.assertEqual(self.pm._commercial_queue, [])
-
 
 class BreakSequenceTests(unittest.TestCase):
     """Run whole breaks through play_next with fake playback."""
@@ -111,10 +86,11 @@ class BreakSequenceTests(unittest.TestCase):
         self.addCleanup(self.window.shutdown_timers)
         self.window.bumps_enabled = True
         self.window._refresh_commercials = Mock(return_value=12)
+        self.window._commercial_roster = Mock(pick=Mock(side_effect=lambda n: [f'ad-{i}.mp4' for i in range(n)]))
         self.window._get_playable_bump = Mock(return_value={'audio': 'bump.mp3'})
         self.pm.commercials = [f'ad-{i}.mp4' for i in range(12)]
         self.window.play_index(0, bypass_bump_gate=True)
-        self.window._last_episode_duration = 22 * MIN
+        self.window._last_episode_duration = 12 * MIN  # One commercial.
 
     def finish_episode(self):
         self.window._advancing_from_eof = True
@@ -134,16 +110,16 @@ class BreakSequenceTests(unittest.TestCase):
     def test_full_break_after_an_episode(self):
         self.window._last_episode_duration = 45 * MIN
         self.finish_episode()
-        for _ in range(5):  # Each of the 5 break videos ends in turn.
+        for _ in range(4):  # Each of the 4 break videos ends in turn.
             self.video_ends()
         self.assertEqual([kind for kind, _ in self.break_videos()],
-                         ['interlude', 'commercial', 'commercial', 'commercial', 'interlude'])
+                         ['interlude', 'commercial', 'commercial', 'interlude'])
         self.window.play_bump.assert_called_once_with({'audio': 'bump.mp3'})
         self.assertEqual(self.window._pending_next_index, 1)  # The bump's end plays E2.
         self.assertIsNone(self.window._pending_bump_item)
 
     def test_short_episode_gets_one_interlude_then_bump(self):
-        self.window._last_episode_duration = 8 * MIN
+        self.window._last_episode_duration = 7 * MIN
         self.finish_episode()
         self.assertEqual(self.break_videos(), [('interlude', 'il-')])
         self.video_ends()
@@ -198,9 +174,20 @@ class BreakSequenceTests(unittest.TestCase):
         window = self.window
         window._locate_commercials = MainWindow._locate_commercials.__get__(window)
         window._refresh_commercials = MainWindow._refresh_commercials.__get__(window)
+        window.commercial_pool_size = 2
+        window._commercial_roster = CommercialRoster(str(Path(self.tmp.name, 'roster.json')))
         window._locate_commercials(str(tv_vibe / 'interludes'))
         self.assertEqual(Path(window._commercials_dir).name, 'Commercials')
         self.assertEqual(len(self.pm.commercials), 3)
+        self.assertEqual(len(window._commercial_roster.pool), 2)  # Pool size, not all files.
+
+    def test_starting_a_commercial_counts_a_play(self):
+        window = self.window
+        window._play_preroll_interstitial = MainWindow._play_preroll_interstitial.__get__(window)
+        window._play_preroll_interstitial('ad-3.mp4', kind='commercial')
+        window._commercial_roster.note_played.assert_called_once_with('ad-3.mp4')
+        window._play_preroll_interstitial('il-1.mp4', kind='interlude')
+        window._commercial_roster.note_played.assert_called_once()
 
     def test_include_choices_are_saved(self):
         self.window.set_tv_vibe_include('commercials', False)

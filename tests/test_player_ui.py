@@ -255,6 +255,32 @@ class PlayerUiTests(unittest.TestCase):
         self.assertEqual(self.window._load_user_settings()["auto_show_trigger_timing"], "queued")
         self.assertIn("Queued", self.window.play_mode_widget.btn_auto_show.toolTip())
 
+    def test_commercials_folder_found_at_startup_is_kept(self):
+        tv_vibe = Path(self.tmp.name, "TV Vibe")
+        (tv_vibe / "interludes").mkdir(parents=True)
+        (tv_vibe / "interludes" / "il.mp4").write_text("x")
+        (tv_vibe / "commercials").mkdir()
+        for i in range(20):
+            (tv_vibe / "commercials" / f"ad{i}.mp4").write_text("x")
+        settings_path = Path(self.window._settings_path)
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings.update({"interlude_folder": str(tv_vibe / "interludes"), "media_directory": ""})
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        window = main.MainWindow()
+        self.addCleanup(self.close_window, window)
+        self.assertEqual(Path(window._commercials_dir), tv_vibe / "commercials")
+        self.assertEqual(window._refresh_commercials(), 16)  # Default pool size.
+        self.assertEqual(len(window.playlist_manager.commercials), 20)
+        self.assertTrue(Path(self.tmp.name, "SleepyShows", "commercial_roster.json").exists())
+
+    def test_commercial_pool_size_setting(self):
+        settings = self.window.bumps_mode_widget
+        spin = settings.findChild(QSpinBox, "tv_vibe_commercial_pool_size")
+        self.assertEqual(spin.value(), 16)
+        spin.setValue(9)
+        self.assertEqual(self.window.commercial_pool_size, 9)
+        self.assertEqual(self.window._load_user_settings()["tv_vibe_commercial_pool_size"], 9)
+
     def test_tv_vibe_checkboxes_include_or_exclude_break_parts(self):
         settings = self.window.bumps_mode_widget
         for part in ("interludes", "bumps", "commercials"):

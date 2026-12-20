@@ -73,6 +73,8 @@ class PlaybackHarness:
         self.tv_vibe_include = {'interludes': True, 'bumps': True, 'commercials': True}
         self._break_videos = []
         self._commercials_dir = ''
+        self.commercial_pool_size = 16
+        self._commercial_roster = Mock(pick=Mock(return_value=[]), sync=Mock(return_value=None), pool=[])
         self._skip_next_preroll_interstitial = False
         self.sleep_timer_active = True
         self.auto_sleep_enabled = False

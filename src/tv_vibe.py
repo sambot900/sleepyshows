@@ -9,8 +9,9 @@ and the break before the first show of a session (or after a manual jump)::
     interlude > bump > (show)
 
 How many commercials play depends on the length of the episode that just
-ended, capped by how many commercial files exist. Without commercials, the
-break uses a single interlude. Any part the user excludes is left out.
+ended (and never more than are in today's rotation; see
+commercial_roster.py). Without commercials, the break uses a single
+interlude. Any part the user excludes is left out.
 """
 
 MINUTE = 60
@@ -18,24 +19,11 @@ MINUTE = 60
 
 def commercials_for_episode(seconds):
     """Commercials after an episode of ``seconds`` length (``None``: unknown -> 0)."""
-    if not seconds or seconds < 10 * MINUTE:
+    if not seconds or seconds < 8 * MINUTE:
         return 0
-    if seconds < 25 * MINUTE:
+    if seconds < 20 * MINUTE:
         return 1
-    if seconds <= 40 * MINUTE:
-        return 2
-    return 3
-
-
-def commercial_cap(file_count):
-    """Most commercials per break for a library of ``file_count`` commercials."""
-    if file_count <= 0:
-        return 0
-    if file_count <= 5:
-        return 1
-    if file_count <= 8:
-        return 2
-    return 3
+    return 2
 
 
 def plan_break(*, last_episode_seconds=None, after_episode=True, include_interludes=True,
@@ -49,7 +37,7 @@ def plan_break(*, last_episode_seconds=None, after_episode=True, include_interlu
     """
     commercials = 0
     if after_episode and include_commercials:
-        commercials = min(commercials_for_episode(last_episode_seconds), commercial_cap(commercial_files))
+        commercials = min(commercials_for_episode(last_episode_seconds), max(0, commercial_files))
 
     steps = []
     if include_interludes:

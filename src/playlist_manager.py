@@ -67,7 +67,6 @@ class PlaylistManager:
         self.interstitials = []
         self.commercial_folder = ""
         self.commercials = []
-        self._commercial_queue = []
         self.current_playlist = [] # List of config objects
         self.current_index = -1
         self.bump_manager = BumpManager()
@@ -1513,7 +1512,7 @@ class PlaylistManager:
         return None
                     
     def scan_commercials(self, folder_path):
-        """Find commercial videos. Keeps the rotation when the files are unchanged."""
+        """Find commercial videos (the daily roster decides which ones air)."""
         found = []
         seen = set()
         if folder_path and os.path.isdir(folder_path):
@@ -1527,27 +1526,9 @@ class PlaylistManager:
                         continue
                     seen.add(key)
                     found.append(p)
-        changed = folder_path != self.commercial_folder or set(found) != set(self.commercials)
         self.commercial_folder = folder_path or ""
         self.commercials = found
-        if changed:
-            self._commercial_queue = []
         return len(found)
-
-    def get_next_commercial_paths(self, count):
-        """Up to ``count`` different commercials. Each plays once before any repeats."""
-        picks = []
-        available = list(self.commercials)
-        count = min(int(count or 0), len(available))
-        while len(picks) < count:
-            if not self._commercial_queue:
-                refill = [p for p in available if p not in picks]
-                random.shuffle(refill)
-                self._commercial_queue = refill
-            p = self._commercial_queue.pop(0)
-            if p not in picks:
-                picks.append(p)
-        return picks
 
     def scan_bumps(self, scripts_folder, music_folder):
         self.bump_manager.load_bumps(scripts_folder)
