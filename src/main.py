@@ -12533,13 +12533,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "History Cleared", "Cleared episode viewing history.")
             return
 
-        playlist_path = os.path.join('playlists', choice)
+        playlists_dir = getattr(self.playlist_manager, 'playlists_dir', None) or 'playlists'
+        playlist_path = os.path.join(playlists_dir, choice)
         if not os.path.exists(playlist_path):
             QMessageBox.warning(self, "Not Found", f"Playlist not found: {choice}")
             return
 
         try:
-            with open(playlist_path, 'r') as f:
+            with open(playlist_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to read playlist: {e}")
